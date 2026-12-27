@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the servers, checks them and writes results/. See README.md.
+# Builds the clients and servers, checks them and writes results/. See README.md.
 root=$(cd "$(dirname "$0")" && pwd) || exit 1
 go build -C "$root" -o tester ./cmd/tester || exit 1
 exec "$root/tester" -root "$root" "$@" # not "go run", which does not pass signals on

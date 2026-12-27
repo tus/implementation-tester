@@ -1,8 +1,9 @@
-// Package compat finds out which parts of the tus 1.0 protocol servers really support, by sending them requests.
+// Package compat finds out which parts of the tus 1.0 protocol clients and servers really support, by
+// watching what they do.
 package compat
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -18,10 +19,10 @@ import (
 	"time"
 )
 
-// Run builds and checks every server in root/implementations, and writes root/results. repos has the checkouts.
+// Run builds and checks every client and server in root/implementations, and writes root/results. repos has the checkouts.
 func Run(ctx context.Context, root, repos string) (err error) {
 	defer func() {
-		if err != nil && ctx.Err() != nil { // whatever went wrong then says nothing about a server
+		if err != nil && ctx.Err() != nil { // whatever went wrong then says nothing about a client or server
 			err = ctx.Err()
 		}
 	}()
@@ -37,63 +38,85 @@ func Run(ctx context.Context, root, repos string) (err error) {
 	if err := os.Remove(table); err != nil && !errors.Is(err, os.ErrNotExist) { // nobody must take old results for new ones
 		return err
 	}
-	var log bytes.Buffer
-	servers, err := checkAll(ctx, root, repos, &log)
-	if err := errors.Join(err, replace(requests, log.String())); err != nil { // the requests can explain an error
+	log, err := create(requests)
+	if err != nil {
+		return err
+	}
+	clients, servers, err := checkAll(ctx, root, repos, log)
+	if err := errors.Join(err, log.finish()); err != nil { // the requests can explain an error
 		return err
 	}
 	fmt.Fprintln(os.Stderr, "writing", table)
-	return replace(table, markdown(time.Now(), servers))
-}
-
-// replace writes a new file, and gives it the name when it is complete. So it follows no link and leaves no half file.
-func replace(name, content string) error {
-	file, err := os.CreateTemp(filepath.Dir(name), filepath.Base(name)+"-")
+	out, err := create(table)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name()) // does nothing after the renaming
-	_, err = file.WriteString(content)
-	if err := errors.Join(err, file.Chmod(0o644), file.Close()); err != nil {
-		return err
-	}
-	return os.Rename(file.Name(), name)
+	out.WriteString(markdown(time.Now(), clients, servers))
+	return out.finish()
 }
 
-// checkAll returns the results of all servers.
-func checkAll(ctx context.Context, root, repos string, log io.Writer) (servers []Server, err error) {
+// newFile gets its name when it is complete. So it follows no link and leaves no half file with that name. Only its owner can
+// read it, because what a client prints can be anything.
+type newFile struct {
+	*bufio.Writer // finish returns its first error
+	file          *os.File
+	name          string
+}
+
+func create(name string) (*newFile, error) {
+	file, err := os.CreateTemp(filepath.Dir(name), filepath.Base(name)+"-")
+	return &newFile{bufio.NewWriter(file), file, name}, err
+}
+
+func (f *newFile) finish() error {
+	defer os.Remove(f.file.Name()) // does nothing after the renaming
+	if err := errors.Join(f.Flush(), f.file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.file.Name(), f.name)
+}
+
+// checkAll returns the results of all clients and servers.
+func checkAll(ctx context.Context, root, repos string, log io.Writer) (clients, servers []Column, err error) {
 	work, err := os.MkdirTemp("", "tus-tester-")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer os.RemoveAll(work)
 
 	names, err := os.ReadDir(filepath.Join(root, "implementations"))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	names = slices.DeleteFunc(names, func(n os.DirEntry) bool { return !n.IsDir() })
 	if len(names) == 0 {
-		return nil, errors.New("there are no implementations")
+		return nil, nil, errors.New("there are no implementations")
 	}
 	for _, n := range names {
 		i := &implementation{name: n.Name(), scripts: filepath.Join(root, "implementations", n.Name()), work: filepath.Join(work, n.Name())}
 		fmt.Fprintln(os.Stderr, "building", i.name)
 		if err := i.build(ctx, filepath.Join(repos, i.name)); err != nil {
-			return nil, fmt.Errorf("%s: %w", i.name, err)
+			return nil, nil, fmt.Errorf("%s: %w", i.name, err)
 		}
 		fmt.Fprintln(os.Stderr, "checking", i.name)
 		fmt.Fprintf(log, "##### %s\n", i.name)
-		list, err := checkServer(ctx, i.start, rows, log)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", i.name, err)
+		var list []Result
+		_, noClient := os.Stat(i.client())
+		if noClient == nil {
+			list, err = checkClient(ctx, i.upload, clientRows, i.work, log)
+			clients = append(clients, Column{i.name, i.commit, list})
+		} else {
+			list, err = checkServer(ctx, i.start, rows, log)
+			servers = append(servers, Column{i.name, i.commit, list})
 		}
-		servers = append(servers, Server{i.name, i.commit, list})
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", i.name, err)
+		}
 	}
-	return servers, nil
+	return clients, servers, nil
 }
 
-// implementation is a server that can be built and started with the scripts in implementations/<name>.
+// implementation is a client or server that can be built and started with the scripts in implementations/<name>.
 type implementation struct {
 	name    string
 	scripts string // directory
@@ -102,6 +125,12 @@ type implementation struct {
 }
 
 func (i *implementation) source() string { return filepath.Join(i.work, "source") }
+func (i *implementation) client() string { return filepath.Join(i.scripts, "client.sh") } // only clients have one
+
+// upload starts a client.
+func (i *implementation) upload(ctx context.Context, env []string, out io.Writer) (*program, error) {
+	return begin(ctx, env, out, i.client(), i.source())
+}
 
 // build exports origin/HEAD of the checkout and builds it. The checkout itself is only read.
 func (i *implementation) build(ctx context.Context, repo string) error {
@@ -144,7 +173,7 @@ func (i *implementation) start(ctx context.Context, expire time.Duration) (*serv
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	p, err := begin(ctx, []string{fmt.Sprintf("MAX_SIZE=%d", maxSize), fmt.Sprintf("EXPIRE_MS=%d", expire.Milliseconds())}, filepath.Join(i.scripts, "run.sh"), i.source(), dir)
+	p, err := begin(ctx, []string{fmt.Sprintf("MAX_SIZE=%d", maxSize), fmt.Sprintf("EXPIRE_MS=%d", expire.Milliseconds())}, nil, filepath.Join(i.scripts, "run.sh"), i.source(), dir)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -165,7 +194,7 @@ func (i *implementation) start(ctx context.Context, expire time.Duration) (*serv
 // checkServer returns a result for each row, and three about all of them. An error means that nothing can be said.
 func checkServer(ctx context.Context, start func(context.Context, time.Duration) (*server, error), rows []row, log io.Writer) ([]Result, error) {
 	results, extensions := make([]Result, len(rows)+1), map[bool][]string{}
-	headers, refused, matches, broken := &verdict{}, &verdict{}, &verdict{}, false
+	headers, refused, creations, matches, broken := &verdict{}, &verdict{}, &verdict{}, &verdict{}, false
 	configuration := func(expires bool) error {
 		s, err := start(ctx, map[bool]time.Duration{true: expiry}[expires])
 		if err != nil {
@@ -181,19 +210,26 @@ func checkServer(ctx context.Context, start func(context.Context, time.Duration)
 			if r.expires != expires {
 				continue
 			}
-			t := &T{ctx: ctx, server: s, log: log, began: time.Now(), headers: headers, refused: refused, broken: broken}
+			t := &T{ctx: ctx, server: s, log: log, began: time.Now(), headers: headers, refused: refused, creations: creations, broken: broken}
 			fmt.Fprintf(log, "\n### %s\n", r.name)
 			if err := t.run(r.run); err != nil {
 				return fmt.Errorf("%s: %w\n%s", r.name, err, s.log())
 			}
 			broken = broken || r.name == "core: PATCH" && !t.works && t.notes[Fails] != nil // then that row accuses
-			results[n] = t.result(r.name, r.spec)
+			if results[n] = t.result(r.name, r.spec); r.name == "creation" {
+				creations.add("", &t.verdict)
+			}
 		}
 		return nil
 	}
 	for _, expires := range []bool{false, true} {
 		if err := configuration(expires); err != nil {
 			return nil, err
+		}
+	}
+	for n, r := range rows {
+		if r.name == "creation" { // now all ordinary uploads are there
+			results[n] = creations.result(r.name, r.spec)
 		}
 	}
 	compare(rows, results[:len(rows)], extensions, matches)
@@ -241,7 +277,8 @@ type program struct {
 	err   error // after the end
 }
 
-func begin(ctx context.Context, env []string, name string, args ...string) (*program, error) {
+// begin starts a program. What it prints is in out, except for the standard output if there is a writer for it.
+func begin(ctx context.Context, env []string, stdout io.Writer, name string, args ...string) (*program, error) {
 	keeper := exec.Command("cat") // waits for input that never comes, and ends with the tester
 	keeper.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	_, err := keeper.StdinPipe()
@@ -258,7 +295,9 @@ func begin(ctx context.Context, env []string, name string, args ...string) (*pro
 	cmd.Cancel = kill
 	cmd.WaitDelay = time.Second // children can keep the output open
 	cmd.Env = append(os.Environ(), env...)
-	cmd.Stdout, cmd.Stderr = &p.out, &p.out
+	if cmd.Stdout, cmd.Stderr = stdout, &p.out; stdout == nil {
+		cmd.Stdout = &p.out
+	}
 	if err := cmd.Start(); err != nil {
 		kill()
 		keeper.Wait()
@@ -277,7 +316,7 @@ func begin(ctx context.Context, env []string, name string, args ...string) (*pro
 
 // run waits for a command, and returns what it printed.
 func run(ctx context.Context, name string, args ...string) (string, error) {
-	p, err := begin(ctx, nil, name, args...)
+	p, err := begin(ctx, nil, nil, name, args...)
 	if err != nil {
 		return "", err
 	}

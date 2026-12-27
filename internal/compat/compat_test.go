@@ -29,6 +29,11 @@ func (c *call) is(method string, status int) bool { return c.method == method &&
 // correct servers do unusual things that the protocol allows.
 var correct = []defect{
 	{name: "nothing unusual"},
+	{name: "says after PATCH that the length is not known yet", after: func(c *call) {
+		if c.is("PATCH", 204) && c.u.length < 0 {
+			c.set("Upload-Defer-Length", 1)
+		}
+	}},
 	{name: "absolute URLs with a query", before: func(c *call) {
 		if list, final := strings.CutPrefix(c.sent.combined("Upload-Concat"), "final;"); final && strings.Count(list+" ", "?a=/b&c=http://"+c.host+" ") != len(strings.Fields(list)) {
 			c.status = 400
@@ -368,6 +373,11 @@ var defects = []defect{
 	{name: "POST answers 200", want: map[string]string{"creation": Fails, "creation-with-upload": Fails, "creation-defer-length": Fails, "concatenation": Fails, "concatenation-unfinished": Fails, "creation: metadata": Fails, "creation: size limit": Fails,
 		"concatenation: the same partial upload twice": Fails, "concatenation: metadata": Fails, "concatenation: Upload-Concat in HEAD": Fails, "concatenation: relative URLs in Upload-Concat": Fails}, after: func(c *call) {
 		if c.is("POST", 201) {
+			c.status = 200
+		}
+	}},
+	{name: "POST answers 200 if uploads expire", want: map[string]string{"creation": Fails}, after: func(c *call) {
+		if c.is("POST", 201) && c.expire > 0 {
 			c.status = 200
 		}
 	}},
@@ -832,6 +842,16 @@ var defects = []defect{
 	}},
 	{name: "always says that the length can change", want: map[string]string{headers: Fails}, after: func(c *call) {
 		if c.is("HEAD", 200) && !c.u.deferred {
+			c.set("Upload-Defer-Length", 1)
+		}
+	}},
+	{name: "says after PATCH that the length can change", want: map[string]string{headers: Fails}, after: func(c *call) {
+		if c.is("PATCH", 204) && c.u.length >= 0 {
+			c.set("Upload-Defer-Length", 1)
+		}
+	}},
+	{name: "says after POST that the length can change", want: map[string]string{headers: Fails}, after: func(c *call) {
+		if c.is("POST", 201) && c.u.length >= 0 {
 			c.set("Upload-Defer-Length", 1)
 		}
 	}},
@@ -1323,9 +1343,18 @@ func TestReport(t *testing.T) {
 	v.note(MissesShould, "y")
 	v.note(Fails, "%d", 5)
 	v.note(Fails, "%d", 5)
-	servers := []Server{{"a", "c1 2026-01-01", []Result{v.result("row", "Quote.")}}, {"b", "c2", []Result{(&verdict{}).result("row", "Quote.")}}}
+	servers := []Column{{"a", "c1 2026-01-01", []Result{v.result("row", "Quote.")}}, {"b", "c2", []Result{(&verdict{}).result("row", "Quote.")}}}
 	for _, want := range []string{"- a: c1 2026-01-01\n", "| | a | b |\n| --- | --- | --- |\n| row | **fails** | supported |\n", "- row, a: fails. 5; also not tested: x; also misses a SHOULD: y\n  > Quote.\n"} {
-		if got := markdown(time.Now(), servers); !strings.Contains(got, want) {
+		if got := markdown(time.Now(), nil, servers); !strings.Contains(got, want) {
+			t.Errorf("%q is missing in\n%s", want, got)
+		}
+	}
+	// Clients have other rows, and a table of their own.
+	c := &verdict{}
+	c.note(Stops, "z")
+	got := markdown(time.Now(), []Column{{"c", "c3", []Result{c.result("other", "Quote."), c.result("more", "Quote.")}}}, servers)
+	for _, want := range []string{"- a: c1 2026-01-01\n- b: c2\n", "- c: c3\n", "## Clients\n\n| | c |\n| --- | --- |\n| other | stops with an error |\n| more | stops with an error |\n\n## Servers\n\n| | a | b |\n", "- other, c: stops with an error. z\n- more, c: stops with an error. z\n- row, a: fails."} {
+		if !strings.Contains(got, want) {
 			t.Errorf("%q is missing in\n%s", want, got)
 		}
 	}
@@ -1359,11 +1388,15 @@ func project(t *testing.T, script string) (root, repos, commit string) {
 
 // An interruption ends everything at once, also what the scripts have started.
 func TestInterruption(t *testing.T) {
-	for _, during := range []string{"build.sh", "run.sh"} {
+	for _, during := range []string{"build.sh", "run.sh", "client.sh"} {
 		root, repos, _ := project(t, `sleep 100 & echo $! > "$(dirname "$0")/child"; wait`)
 		scripts := filepath.Join(root, "implementations", "x")
 		if during == "build.sh" {
 			if err := errors.Join(os.Remove(filepath.Join(scripts, "build.sh")), os.Symlink("run.sh", filepath.Join(scripts, "build.sh"))); err != nil {
+				t.Fatal(err)
+			}
+		} else if during == "client.sh" {
+			if err := os.Rename(filepath.Join(scripts, "run.sh"), filepath.Join(scripts, "client.sh")); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1396,8 +1429,13 @@ func TestInterruption(t *testing.T) {
 	}
 }
 
-// TestMain lets the test program be a server, too, see TestRun.
+// TestMain lets the test program be a server or a client, too, see TestRun and TestRunClient.
 func TestMain(m *testing.M) {
+	if os.Getenv("TESTER_UPLOAD") != "" {
+		p, _ := fakeClient{}.start(context.Background(), os.Environ(), os.Stdout)
+		<-p.ended
+		os.Exit(0)
+	}
 	dir := os.Getenv("TESTER_SERVE")
 	if dir == "" {
 		os.Exit(m.Run())
@@ -1459,6 +1497,9 @@ func TestResults(t *testing.T) {
 		info, missing := os.Lstat(filepath.Join(results, "tus-1.0.md"))
 		if blocked && (err == nil || !os.IsNotExist(missing)) || !blocked && (err != nil || missing != nil || !info.Mode().IsRegular()) {
 			t.Error(blocked, err, missing)
+		}
+		if log, err := os.Stat(filepath.Join(results, "requests.txt")); err != nil || !blocked && log.Mode().Perm() != 0o600 {
+			t.Error("others can read the requests", err)
 		}
 		if text, _ := os.ReadFile(other); string(text) != "other" {
 			t.Error("a link was followed")
