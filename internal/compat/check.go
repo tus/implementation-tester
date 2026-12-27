@@ -44,14 +44,15 @@ type T struct {
 	began         time.Time
 	headers       *verdict // about the headers of every answer
 	refused       *verdict // about all HEAD requests without a result
+	creations     *verdict // about all ordinary uploads, for the row "creation"
 	single        []string // the ordinary uploads, neither partial nor final
+	sized         []string // the uploads whose length was declared
 	works, broken bool     // tells "core: PATCH" about a simple upload, and tells the later rows that it did not work
 	last          answer
 }
 
 type stop struct{ err error } // ends a check. With an error, nothing can be said about the server at all
 
-func (t *T) fail(format string, a ...any)        { t.note(Fails, format, a...) }
 func (t *T) fatal(format string, a ...any)       { t.fail(format, a...); panic(stop{}) }
 func (t *T) unsupported(format string, a ...any) { t.note(NotSupported, format, a...); panic(stop{}) }
 func (t *T) notTested(format string, a ...any)   { t.note(NotTested, format, a...); panic(stop{}) }
@@ -126,7 +127,7 @@ func (t *T) send(method, url string, body io.Reader, size int, h ...string) (ans
 		req.Header.Set(h[i], h[i+1])
 	}
 	fmt.Fprintf(t.log, "\n%s %s (%d bytes)\n", method, url, size)
-	t.write(req.Header)
+	writeHeader(t.log, req.Header)
 	ended := &atomic.Bool{}
 	if c, is := body.(*cut); is {
 		ended = &c.ended
@@ -148,13 +149,24 @@ func (t *T) send(method, url string, body io.Reader, size int, h ...string) (ans
 		return answer{}, err
 	}
 	fmt.Fprintf(t.log, "-> %d\n", res.StatusCode)
-	t.write(res.Header)
+	writeHeader(t.log, res.Header)
 	a := answer{res.StatusCode, res.Header}
 	if method == "POST" && a.ok() && req.Header["Upload-Concat"] == nil {
 		t.single = append(t.single, locate(t.server.url, a.combined("Location")))
 	}
+	if u := t.about(method, url, a); u != "" && a.ok() && req.Header["Upload-Length"] != nil {
+		t.sized = append(t.sized, u)
+	}
 	t.judge(method, url, a, req.Header.Get("Tus-Resumable") == version)
 	return a, nil
+}
+
+// about returns the URL of the upload that an answer is about. For a creation, it is the new one, or "".
+func (t *T) about(method, url string, a answer) string {
+	if method == "POST" && url == t.server.url {
+		return locate(url, a.combined("Location"))
+	}
+	return url
 }
 
 // judge looks at the headers of every answer. They have rows of their own, so that one rare answer does not spoil all
@@ -163,7 +175,8 @@ func (t *T) judge(method, url string, a answer, ours bool) {
 	for _, f := range formats {
 		t.headers.failIf(a.header[f.name] != nil && !f.valid(a.combined(f.name)), "%s answered with a wrong %s: %q", method, f.name, f.rule)
 	}
-	t.headers.failIf(a.header["Upload-Length"] != nil && a.header["Upload-Defer-Length"] != nil, "%s answered with both Upload-Length and Upload-Defer-Length: %q", method, "If the length of an upload is not deferred, this header MUST be omitted.")
+	known := a.header["Upload-Length"] != nil || a.ok() && slices.Contains(t.sized, t.about(method, url, a))
+	t.headers.failIf(known && a.header["Upload-Defer-Length"] != nil, "%s answered with Upload-Defer-Length, but the length is known: %q", method, "If the length of an upload is not deferred, this header MUST be omitted.")
 	versions := a.items("Tus-Version")
 	t.headers.failIf((versions != nil || method == "OPTIONS" && a.informs()) && !slices.Contains(versions, version), "%s answered without %s in Tus-Version", method, version)
 	if method == "OPTIONS" {
@@ -185,10 +198,10 @@ func (t *T) judge(method, url string, a answer, ours bool) {
 	about.failIf(!slices.ContainsFunc(a.items("Cache-Control"), func(s string) bool { return strings.EqualFold(s, "no-store") }), "HEAD answered %d without Cache-Control: no-store", a.status)
 }
 
-func (t *T) write(h http.Header) {
+func writeHeader(log io.Writer, h http.Header) {
 	var b strings.Builder
 	h.Write(&b)
-	io.WriteString(t.log, strings.ReplaceAll(b.String(), "\r\n", "\n"))
+	io.WriteString(log, strings.ReplaceAll(b.String(), "\r\n", "\n"))
 }
 
 // sleep ends the check when the program is interrupted.
@@ -229,7 +242,8 @@ func (t *T) create(n int) (url string) {
 	if !r.ok() {
 		t.notTested("no upload could be created, POST answered %d", r.status)
 	}
-	return t.location(r) // the row "creation" judges the rest of the answer
+	t.creations.created(r)
+	return t.location(r)
 }
 
 // begun makes an upload for text, which has only the first 5 bytes. What a row does next must not harm them.
@@ -249,14 +263,15 @@ func (t *T) extended(what string, size int, body string, h ...string) (url strin
 		t.create(5) // or else it is not about this way
 		t.unsupported("%s answered %d", what, r.status)
 	}
-	return t.created(r)
+	t.created(r)
+	return t.location(r)
 }
 
-// created judges the answer to a successful creation, and returns the URL of the upload.
-func (t *T) created(r answer) string {
+// created judges the answer to a successful creation.
+func (v *verdict) created(r answer) {
 	_, err := url.Parse(r.combined("Location"))
-	t.failIf(r.status != 201 || err != nil || r.combined("Location") == "" || len(r.header["Location"]) > 1, "POST answered %d with Location %.50q instead of 201 with a URL", r.status, r.combined("Location"))
-	return t.location(r)
+	v.failIf(r.status != 201, "POST answered %d instead of 201", r.status)
+	v.failIf(err != nil || r.combined("Location") == "" || len(r.header["Location"]) > 1, "POST answered with Location %.50q instead of a URL", r.combined("Location"))
 }
 
 func (t *T) location(r answer) (url string) {

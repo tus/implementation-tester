@@ -122,12 +122,14 @@ var rows = []row{
 			} else if !r.ok() {
 				t.unsupported("POST answered %d", r.status)
 			}
-			u := t.created(r)
+			t.created(r)
+			u := t.location(r)
 			t.offset(u, 0, 0, 5)
 			if r = t.do("POST", t.server.url, "", length(0)...); !r.ok() {
 				t.fatal("POST for an empty upload answered %d", r.status)
 			}
-			empty := t.created(r)
+			t.created(r)
+			empty := t.location(r)
 			t.complete(empty, "")
 			t.failIf(empty == u, "two uploads have the same URL")
 		}},
@@ -168,7 +170,8 @@ var rows = []row{
 			t.missIf(unnamed, "OPTIONS answered without Tus-Max-Size")
 			t.failIf(above.status != 413, "POST with a length above the limit answered %d instead of 413", above.status)
 			t.brokenIf(!exact.ok(), "POST with exactly the maximum length answered %d", exact.status)
-			t.offset(t.created(exact), 0, 0, limit)
+			t.created(exact)
+			t.offset(t.location(exact), 0, 0, limit)
 		}},
 	{name: "creation-with-upload", extension: true,
 		spec: "The Client MAY include either the entirety or a chunk of the upload data in the body of the POST request. The Server SHOULD accept as many bytes as possible and MUST include the Upload-Offset header in the response and MUST set its value to the offset of the upload after applying the accepted bytes.",

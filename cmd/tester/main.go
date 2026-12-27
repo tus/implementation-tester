@@ -1,4 +1,4 @@
-// Command tester builds tus servers, checks them and writes the results.
+// Command tester builds tus clients and servers, checks them and writes the results.
 package main
 
 import (
@@ -16,7 +16,7 @@ import (
 func main() {
 	home, _ := os.UserHomeDir()
 	root := flag.String("root", ".", "directory with implementations/ and results/")
-	repos := flag.String("repos", filepath.Join(home, "code"), "directory with the checkouts of the servers, which are only read")
+	repos := flag.String("repos", filepath.Join(home, "code"), "directory with the checkouts of the clients and servers, which are only read")
 	flag.Parse()
 	if flag.NArg() > 0 {
 		fmt.Fprintf(os.Stderr, "unexpected argument %q\n", flag.Arg(0))
